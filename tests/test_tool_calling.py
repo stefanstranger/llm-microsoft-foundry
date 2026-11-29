@@ -1,4 +1,6 @@
+import asyncio
 import json
+import threading
 
 import click
 import httpx
@@ -30,11 +32,18 @@ class FakeFoundry:
         self.requests: list[dict] = []
         self.responses: list[httpx.Response] = []
         real_client = httpx.Client
+        real_async_client = httpx.AsyncClient
 
         def client_factory(*args, **kwargs):
             return real_client(transport=httpx.MockTransport(self._handle))
 
         monkeypatch.setattr(foundry.httpx, "Client", client_factory)
+        monkeypatch.setattr(
+            foundry.httpx, "AsyncClient",
+            lambda *args, **kwargs: real_async_client(
+                transport=httpx.MockTransport(self._handle)
+            ),
+        )
         monkeypatch.setattr(foundry, "_get_access_token", lambda *_: "token")
 
     def _handle(self, request: httpx.Request) -> httpx.Response:
@@ -719,9 +728,14 @@ def test_register_models_keeps_tools_opt_in(monkeypatch):
     )
     registered = []
 
-    foundry.register_models(lambda model, aliases=(): registered.append(model))
+    foundry.register_models(
+        lambda model, async_model=None, aliases=(): registered.append(
+            (model, async_model)
+        )
+    )
 
-    assert [m.supports_tools for m in registered] == [False, True]
+    assert [m.supports_tools for m, _ in registered] == [False, True]
+    assert [m.supports_tools for _, m in registered] == [False, True]
 
 
 # ---------------------------------------------------------------------------
@@ -760,3 +774,155 @@ def test_max_tokens_retry_preserves_tools(monkeypatch, stream):
     assert "max_tokens" not in retry
     assert first["tools"] == retry["tools"] == [LOOKUP_CHAT_SCHEMA]
     assert first["messages"] == retry["messages"]
+
+
+def _async_model():
+    return foundry.AsyncFoundryModel(
+        model_id="foundry-test",
+        deployment="test-deployment",
+        api_base=API_BASE,
+        supports_tools=True,
+    )
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_async_chain_preserves_tools_and_conversation(monkeypatch, stream):
+    api = FakeFoundry(monkeypatch)
+    api.reply_tool_calls([("call_1", "lookup_chat", {"name": "Ops"})], stream)
+    api.reply_text("Found Ops.", stream)
+    api.reply_text("You asked about Ops.", stream)
+    main_thread = threading.get_ident()
+    token_threads = []
+
+    def token():
+        token_threads.append(threading.get_ident())
+        return "token"
+
+    monkeypatch.setattr(foundry, "_get_access_token", token)
+
+    async def run():
+        conversation = _async_model().conversation()
+        chain = conversation.chain(
+            "Find Ops", system="Be brief.", tools=[lookup_chat], stream=stream
+        )
+        texts = []
+        async for response in chain.responses():
+            texts.append(await response.text())
+        assert texts == ["", "Found Ops."]
+        response = await conversation.prompt("What did I ask?", stream=stream)
+        assert await response.text() == "You asked about Ops."
+
+    asyncio.run(run())
+    assert all(thread != main_thread for thread in token_threads)
+    assert api.requests[0]["tools"] == [LOOKUP_CHAT_SCHEMA]
+    assert api.requests[1]["messages"][-1] == {
+        "role": "tool", "tool_call_id": "call_1", "content": "chat-id-for-Ops"
+    }
+    assert api.requests[2]["messages"][-2:] == [
+        {"role": "assistant", "content": "Found Ops."},
+        {"role": "user", "content": "What did I ask?"},
+    ]
+
+
+def test_async_fragmented_tool_calls(monkeypatch):
+    api = FakeFoundry(monkeypatch)
+    api.reply_stream([
+        {"tool_calls": [{
+            "index": 0, "id": "call_1",
+            "function": {"name": "lookup_chat", "arguments": '{"name":'},
+        }]},
+        {"tool_calls": [{
+            "index": 0, "function": {"arguments": '"Ops"}'},
+        }]},
+    ])
+
+    async def run():
+        response = await _async_model().prompt("Find Ops", tools=[lookup_chat])
+        assert await response.tool_calls() == [
+            llm.ToolCall(
+                name="lookup_chat", arguments={"name": "Ops"},
+                tool_call_id="call_1",
+            )
+        ]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_async_retry_and_errors(monkeypatch, stream):
+    api = FakeFoundry(monkeypatch)
+    api.reply_error(400, {"error": {
+        "param": "max_tokens", "code": "unsupported_parameter",
+        "message": "Use max_completion_tokens instead.",
+    }})
+    api.reply_text("Done.", stream)
+    api.reply_error(403, {"error": {"message": "Access denied"}})
+
+    async def run():
+        response = await _async_model().prompt(
+            "Hello", stream=stream, max_tokens=10, tools=[lookup_chat]
+        )
+        assert await response.text() == "Done."
+        with pytest.raises(click.ClickException, match="Access denied"):
+            response = await _async_model().prompt("Hello", stream=stream)
+            await response.text()
+
+    asyncio.run(run())
+    assert api.requests[1]["max_completion_tokens"] == 10
+    assert "max_tokens" not in api.requests[1]
+    assert api.requests[0]["tools"] == api.requests[1]["tools"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_async_malformed_tool_arguments(monkeypatch, stream):
+    api = FakeFoundry(monkeypatch)
+    if stream:
+        api.reply_stream([{"tool_calls": [{
+            "index": 0, "id": "call_bad",
+            "function": {"name": "lookup_chat", "arguments": "[]"},
+        }]}])
+    else:
+        api.reply({"content": None, "tool_calls": [
+            _tool_call("call_bad", "lookup_chat", "[]")
+        ]})
+
+    async def run():
+        with pytest.raises(click.ClickException, match="not a JSON object"):
+            response = await _async_model().prompt(
+                "Find Ops", tools=[lookup_chat], stream=stream
+            )
+            await response.text()
+
+    asyncio.run(run())
+
+
+def test_datasette_agent_model_and_tool_chain(monkeypatch, tmp_path):
+    datasette_app = pytest.importorskip("datasette.app")
+    datasette_llm = pytest.importorskip("datasette_llm")
+    monkeypatch.setenv("LLM_USER_PATH", str(tmp_path))
+    (tmp_path / "foundry_models.yaml").write_text(
+        "models:\n- model_id: foundry-agent-test\n"
+        f"  api_base: {API_BASE}\n"
+        "  supports_tools: true\n  aliases: [agent-test]\n"
+    )
+    api = FakeFoundry(monkeypatch)
+    api.reply_tool_calls([("call_1", "lookup_chat", {"name": "Ops"})], True)
+    api.reply_text("Found Ops.", True)
+    ds = datasette_app.Datasette([], config={"plugins": {"datasette-llm": {
+        "default_model": "agent-test",
+        "models": ["foundry-agent-test"],
+    }}})
+
+    async def run():
+        service = datasette_llm.LLM(ds)
+        models = await service.models(purpose="agent", actor={"id": "root"})
+        assert [model.model_id for model in models] == ["foundry-agent-test"]
+        assert models[0].supports_tools
+        model = await service.model(purpose="agent", actor={"id": "root"})
+        texts = []
+        async for response in model.chain("Find Ops", tools=[lookup_chat]).responses():
+            texts.append(await response.text())
+        assert texts == ["", "Found Ops."]
+
+    asyncio.run(run())
+    assert api.requests[1]["messages"][-1]["content"] == "chat-id-for-Ops"

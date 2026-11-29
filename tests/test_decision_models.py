@@ -51,11 +51,15 @@ def test_register_models_defaults_existing_config_to_chat(monkeypatch):
     registered = []
 
     foundry.register_models(
-        lambda model, aliases=(): registered.append((model, aliases))
+        lambda model, async_model=None, aliases=(): registered.append(
+            (model, async_model, aliases)
+        )
     )
 
     assert isinstance(registered[0][0], foundry.FoundryModel)
     assert isinstance(registered[1][0], foundry.FoundryDecisionModel)
+    assert isinstance(registered[0][1], foundry.AsyncFoundryModel)
+    assert registered[1][1] is None
 
 
 def test_decision_request_with_state_and_questions(monkeypatch):

@@ -152,6 +152,63 @@ If Foundry returns a tool call whose arguments are not a valid JSON object, the
 command stops with an error that shows the tool name, call ID, and raw
 arguments instead of running the tool with guessed input.
 
+## Use with Datasette and Datasette Agent
+
+Chat deployments register both synchronous and asynchronous LLM models.
+The async implementation supports streaming, conversation history and tool
+calling, as required by `datasette-llm` and `datasette-agent`.
+
+Install the plugin in the **same Python environment as Datasette**, even if it
+is already installed in a separate `llm` tool environment. For a local checkout:
+
+```powershell
+uv pip install --python C:\datasette\.venv\Scripts\python.exe `
+  -e C:\path\to\llm-microsoft-foundry
+```
+
+Authenticate using `az login` and configure a chat deployment that supports tools:
+
+```powershell
+C:\datasette\.venv\Scripts\llm.exe foundry add-model `
+  --model-id foundry-agent `
+  --api-base https://YOUR-RESOURCE.services.ai.azure.com `
+  --deployment YOUR-DEPLOYMENT `
+  --api-type chat `
+  --tools
+```
+
+Set the matching model ID in your Datasette configuration:
+
+```yaml
+plugins:
+  datasette-llm:
+    default_model: foundry-agent
+    models:
+      - foundry-agent
+```
+
+No API key or `require_keys: false` setting is needed. The plugin handles Entra
+authentication; the Datasette process needs an identity with inference access
+and the same LLM user directory containing `foundry_models.yaml`. Restart
+Datasette after installing the plugin or changing model configuration.
+
+Check async discovery without making an inference request:
+
+```powershell
+C:\datasette\.venv\Scripts\python.exe -c "import llm; m = llm.get_async_model('foundry-agent'); print(m.model_id, m.supports_tools)"
+```
+
+Then start Datasette with a separate internal database for agent conversations:
+
+```powershell
+C:\datasette\.venv\Scripts\datasette.exe -i C:\path\to\blog.db `
+  --internal C:\path\to\internal.db -c C:\path\to\datasette.yaml --root
+```
+
+Open the root-login URL printed in the terminal, then visit `/-/agent` and start
+a new chat. Decision models remain synchronous and do not support agent
+conversations or tools.
+
 ## Use Microsoft-Decision-1
 
 [Microsoft-Decision-1](https://learn.microsoft.com/azure/foundry/foundry-models/how-to/use-foundry-models-microsoft-decision)
