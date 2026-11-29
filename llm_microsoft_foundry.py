@@ -8,9 +8,10 @@ No API key is required; bearer tokens are fetched and cached automatically.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Iterator, Mapping
 from typing import Any
 
 import click
@@ -74,20 +75,23 @@ def register_models(register):
             "api_base": entry["api_base"],
         }
         if api_type == "chat":
-            model = FoundryModel(
+            chat_args = dict(
                 **common_args,
                 supports_tools=entry.get("supports_tools", False),
                 supports_vision=entry.get("supports_vision", False),
             )
+            model = FoundryModel(**chat_args)
+            async_model = AsyncFoundryModel(**chat_args)
         elif api_type == "decision":
             model = FoundryDecisionModel(**common_args)
+            async_model = None
         else:
             raise click.ClickException(
                 f"Unsupported api_type {api_type!r} for model "
                 f"{entry['model_id']!r}. Expected 'chat' or 'decision'."
             )
         aliases = entry.get("aliases", [])
-        register(model, aliases=aliases)
+        register(model, async_model=async_model, aliases=aliases)
 
 
 @llm.hookimpl
@@ -254,7 +258,7 @@ def _save_config(config: dict):
 # ---------------------------------------------------------------------------
 
 
-class FoundryModel(llm.Model):
+class _FoundryChat:
     can_stream = True
 
     class Options(llm.Options):
@@ -343,6 +347,24 @@ class FoundryModel(llm.Model):
         updated["max_completion_tokens"] = updated.pop("max_tokens")
         return updated
 
+    @staticmethod
+    def _record_message(response, data: dict) -> str:
+        response.response_json = data
+        message = data["choices"][0]["message"]
+        parsed_calls = [
+            _parse_tool_call(
+                tool_call.get("id"),
+                (tool_call.get("function") or {}).get("name"),
+                (tool_call.get("function") or {}).get("arguments"),
+            )
+            for tool_call in message.get("tool_calls") or []
+        ]
+        for tool_call in parsed_calls:
+            response.add_tool_call(tool_call)
+        return message.get("content") or ""
+
+
+class FoundryModel(_FoundryChat, llm.Model):
     def execute(self, prompt, stream, response, conversation) -> Iterator[str]:
         token = _get_access_token()
         headers = {
@@ -374,19 +396,7 @@ class FoundryModel(llm.Model):
                         )
                 _raise_for_status(r)
                 data = r.json()
-                response.response_json = data
-                message = data["choices"][0]["message"]
-                text = message.get("content") or ""
-                parsed_calls = [
-                    _parse_tool_call(
-                        tool_call.get("id"),
-                        (tool_call.get("function") or {}).get("name"),
-                        (tool_call.get("function") or {}).get("arguments"),
-                    )
-                    for tool_call in message.get("tool_calls") or []
-                ]
-                for tool_call in parsed_calls:
-                    response.add_tool_call(tool_call)
+                text = self._record_message(response, data)
                 if text:
                     yield text
 
@@ -441,6 +451,93 @@ class FoundryModel(llm.Model):
                     break
         if chunks:
             response.response_json = chunks[-1]
+        parsed_calls = [
+            _parse_tool_call(call["id"], call["name"], call["arguments"])
+            for _, call in sorted(tool_calls.items())
+        ]
+        for tool_call in parsed_calls:
+            response.add_tool_call(tool_call)
+
+
+class AsyncFoundryModel(_FoundryChat, llm.AsyncModel):
+    async def execute(
+        self, prompt, stream, response, conversation
+    ) -> AsyncIterator[str]:
+        # Azure CLI credential acquisition is blocking, even for async prompts.
+        token = await asyncio.to_thread(_get_access_token)
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+        body = self._build_body(prompt, conversation)
+        if stream:
+            async for text in self._stream(headers, body, response):
+                yield text
+        else:
+            body["stream"] = False
+            async with httpx.AsyncClient() as client:
+                r = await client.post(
+                    self._chat_url(), headers=headers, json=body, timeout=120
+                )
+                if r.status_code >= 400:
+                    try:
+                        detail = r.json()
+                    except (json.JSONDecodeError, UnicodeDecodeError):
+                        detail = None
+                    if _wants_max_completion_tokens(detail) and "max_tokens" in body:
+                        body = self._switch_to_max_completion_tokens(body)
+                        r = await client.post(
+                            self._chat_url(), headers=headers, json=body, timeout=120
+                        )
+                _raise_for_status(r)
+                text = self._record_message(response, r.json())
+                if text:
+                    yield text
+
+    async def _stream(
+        self, headers: dict, body: dict, response
+    ) -> AsyncIterator[str]:
+        tool_calls: dict[int, dict[str, Any]] = {}
+        attempts = [body]
+        if "max_tokens" in body:
+            attempts.append(self._switch_to_max_completion_tokens(body))
+        async with httpx.AsyncClient() as client:
+            for index, attempt_body in enumerate(attempts):
+                async with client.stream(
+                    "POST", self._chat_url(), headers=headers,
+                    json=attempt_body, timeout=120,
+                ) as r:
+                    if r.status_code >= 400:
+                        await r.aread()
+                        if index == 0 and "max_tokens" in attempt_body:
+                            try:
+                                detail = r.json()
+                            except (json.JSONDecodeError, UnicodeDecodeError):
+                                detail = None
+                            if _wants_max_completion_tokens(detail):
+                                continue
+                        _raise_for_status(r)
+                    async for line in r.aiter_lines():
+                        if not line.startswith("data: "):
+                            continue
+                        payload = line[len("data: ") :]
+                        if payload.strip() == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(payload)
+                        except json.JSONDecodeError:
+                            continue
+                        response.response_json = chunk
+                        choices = chunk.get("choices")
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        for fragment in delta.get("tool_calls") or []:
+                            _merge_tool_call_fragment(tool_calls, fragment)
+                        text = delta.get("content") or ""
+                        if text:
+                            yield text
+                    break
         parsed_calls = [
             _parse_tool_call(call["id"], call["name"], call["arguments"])
             for _, call in sorted(tool_calls.items())
