@@ -2,9 +2,29 @@
 title: Change Log
 description: Project change notes for llm-microsoft-foundry
 author: Microsoft
-ms.date: 2026-10-19
+ms.date: 2026-11-29
 ms.topic: reference
 ---
+
+## 2026-11-29 - 0.4.0
+
+Added asynchronous chat models for compatibility with `datasette-llm` and
+Datasette Agent.
+
+The plugin now:
+
+* Registers matching synchronous and asynchronous chat models with the same
+  model IDs, aliases and opt-in tool and vision capabilities
+* Supports asynchronous streaming, tool-call fragments and conversation history
+* Uses asynchronous HTTP and moves blocking Entra token acquisition off the
+  event loop
+* Preserves explicit API errors, malformed tool-argument validation and
+  `max_completion_tokens` retries for asynchronous requests
+* Documents installation in Datasette's own Python environment and agent setup
+
+Authentication remains keyless through `DefaultAzureCredential`. Existing CLI
+chat behavior is preserved; decision models remain synchronous and do not
+support agent conversations or tools.
 
 ## 2026-10-19
 
