@@ -2,7 +2,6 @@
 title: LLM Microsoft Foundry
 description: Use Microsoft Foundry chat and decision models with the LLM command-line tool
 ---
-
 LLM plugin for [Microsoft Foundry](https://learn.microsoft.com/azure/ai-foundry/) models.
 
 Authenticates transparently using `az login` (no API key needed) and lets you
@@ -41,15 +40,15 @@ llm foundry add-model \
   --alias gpt54
 ```
 
-| Option | Description |
-|--------|-------------|
-| `--model-id` | Unique local identifier (used with `llm -m`) |
-| `--api-base` | Foundry resource root URL (the **resource root**, not a project URL) |
-| `--deployment` | Exact deployment name in Foundry (defaults to `--model-id`) |
-| `--api-type` | Inference API exposed by the deployment: `chat` or `decision` |
-| `--tools` / `--no-tools` | Advertise tool calling for a chat deployment whose model supports it |
-| `--vision` / `--no-vision` | Enable image attachment support |
-| `--alias` | Short alias(es), repeatable |
+| Option                         | Description                                                                |
+| ------------------------------ | -------------------------------------------------------------------------- |
+| `--model-id`                 | Unique local identifier (used with `llm -m`)                             |
+| `--api-base`                 | Foundry resource root URL (the **resource root**, not a project URL) |
+| `--deployment`               | Exact deployment name in Foundry (defaults to `--model-id`)              |
+| `--api-type`                 | Inference API exposed by the deployment: `chat` or `decision`          |
+| `--tools` / `--no-tools`   | Advertise tool calling for a chat deployment whose model supports it       |
+| `--vision` / `--no-vision` | Enable image attachment support                                            |
+| `--alias`                    | Short alias(es), repeatable                                                |
 
 The API type defaults to `chat`, so configurations created by earlier plugin
 versions continue to work. Decision models do not support the `--tools` or
@@ -81,7 +80,6 @@ aliases:
 
 > **Migrating from an older version?** If you have a `foundry_config.json`, it is migrated to `foundry_models.yaml` automatically on the next `llm` invocation.
 
-
 ## Use
 
 ```powershell
@@ -107,11 +105,28 @@ llm foundry whoami
 llm -m foundry-gpt-5.4 -o temperature 0.2 -o max_tokens 512 "Write a haiku"
 ```
 
-| Option | Default | Description |
-|--------|---------|-------------|
-| `temperature` | model default | Sampling temperature (0–2) |
-| `max_tokens` | model default | Max output tokens |
-| `top_p` | model default | Nucleus sampling probability |
+| Option          | Default       | Description                  |
+| --------------- | ------------- | ---------------------------- |
+| `temperature` | model default | Sampling temperature (0–2)  |
+| `max_tokens`  | model default | Max output tokens            |
+| `top_p`       | model default | Nucleus sampling probability |
+
+### Reasoning
+
+Chat models can return structured text and thinking blocks, as used by
+Mistral. The plugin separates answer text from thinking and records thinking
+as LLM reasoning, for both streaming and non-streaming responses and the
+Python sync and async APIs. Ordinary string responses continue to work.
+
+To hide reasoning in streamed CLI output:
+
+```powershell
+llm -m foundry-mistral-large-4 --hide-reasoning "What is the capital of the US?"
+llm chat -m foundry-mistral-large-4 --hide-reasoning
+```
+
+Use the model ID you configured for your Mistral deployment. Reasoning remains
+available in LLM's response parts and logs; hiding it only changes display.
 
 ### Tools
 

@@ -18,6 +18,7 @@ import click
 import httpx
 import llm
 import yaml
+from llm.parts import StreamEvent
 from pydantic import Field
 
 # ---------------------------------------------------------------------------
@@ -348,7 +349,7 @@ class _FoundryChat:
         return updated
 
     @staticmethod
-    def _record_message(response, data: dict) -> str:
+    def _record_message(response, data: dict) -> Iterator[str | StreamEvent]:
         response.response_json = data
         message = data["choices"][0]["message"]
         parsed_calls = [
@@ -361,11 +362,13 @@ class _FoundryChat:
         ]
         for tool_call in parsed_calls:
             response.add_tool_call(tool_call)
-        return message.get("content") or ""
+        yield from _content_chunks(message.get("content"))
 
 
 class FoundryModel(_FoundryChat, llm.Model):
-    def execute(self, prompt, stream, response, conversation) -> Iterator[str]:
+    def execute(
+        self, prompt, stream, response, conversation
+    ) -> Iterator[str | StreamEvent]:
         token = _get_access_token()
         headers = {
             "Authorization": f"Bearer {token}",
@@ -396,11 +399,11 @@ class FoundryModel(_FoundryChat, llm.Model):
                         )
                 _raise_for_status(r)
                 data = r.json()
-                text = self._record_message(response, data)
-                if text:
-                    yield text
+                yield from self._record_message(response, data)
 
-    def _stream(self, headers: dict, body: dict, response) -> Iterator[str]:
+    def _stream(
+        self, headers: dict, body: dict, response
+    ) -> Iterator[str | StreamEvent]:
         chunks: list = []
         # Streamed tool calls arrive as fragments keyed by their index.
         tool_calls: dict[int, dict[str, Any]] = {}
@@ -445,9 +448,7 @@ class FoundryModel(_FoundryChat, llm.Model):
                         delta = choices[0].get("delta") or {}
                         for fragment in delta.get("tool_calls") or []:
                             _merge_tool_call_fragment(tool_calls, fragment)
-                        text = delta.get("content") or ""
-                        if text:
-                            yield text
+                        yield from _content_chunks(delta.get("content"))
                     break
         if chunks:
             response.response_json = chunks[-1]
@@ -462,7 +463,7 @@ class FoundryModel(_FoundryChat, llm.Model):
 class AsyncFoundryModel(_FoundryChat, llm.AsyncModel):
     async def execute(
         self, prompt, stream, response, conversation
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | StreamEvent]:
         # Azure CLI credential acquisition is blocking, even for async prompts.
         token = await asyncio.to_thread(_get_access_token)
         headers = {
@@ -490,13 +491,12 @@ class AsyncFoundryModel(_FoundryChat, llm.AsyncModel):
                             self._chat_url(), headers=headers, json=body, timeout=120
                         )
                 _raise_for_status(r)
-                text = self._record_message(response, r.json())
-                if text:
-                    yield text
+                for chunk in self._record_message(response, r.json()):
+                    yield chunk
 
     async def _stream(
         self, headers: dict, body: dict, response
-    ) -> AsyncIterator[str]:
+    ) -> AsyncIterator[str | StreamEvent]:
         tool_calls: dict[int, dict[str, Any]] = {}
         attempts = [body]
         if "max_tokens" in body:
@@ -534,9 +534,8 @@ class AsyncFoundryModel(_FoundryChat, llm.AsyncModel):
                         delta = choices[0].get("delta") or {}
                         for fragment in delta.get("tool_calls") or []:
                             _merge_tool_call_fragment(tool_calls, fragment)
-                        text = delta.get("content") or ""
-                        if text:
-                            yield text
+                        for content_chunk in _content_chunks(delta.get("content")):
+                            yield content_chunk
                     break
         parsed_calls = [
             _parse_tool_call(call["id"], call["name"], call["arguments"])
@@ -544,6 +543,46 @@ class AsyncFoundryModel(_FoundryChat, llm.AsyncModel):
         ]
         for tool_call in parsed_calls:
             response.add_tool_call(tool_call)
+
+
+def _block_text(block: object) -> str:
+    if not isinstance(block, dict) or block.get("type") != "text":
+        raise click.ClickException("Expected a Foundry text content block.")
+    text = block.get("text")
+    if not isinstance(text, str):
+        raise click.ClickException("Foundry text content must be a string.")
+    return text
+
+
+def _content_chunks(content: object) -> Iterator[str | StreamEvent]:
+    """Translate Foundry content into answer text and LLM reasoning events."""
+    if content is None:
+        return
+    if isinstance(content, str):
+        if content:
+            yield content
+        return
+    if not isinstance(content, list):
+        raise click.ClickException("Foundry content must be a string, list or null.")
+    for block in content:
+        if not isinstance(block, dict):
+            raise click.ClickException("Foundry content blocks must be objects.")
+        if block.get("type") == "thinking":
+            thinking = block.get("thinking")
+            if not isinstance(thinking, list):
+                raise click.ClickException("Foundry thinking content must be a list.")
+            for thought in thinking:
+                text = _block_text(thought)
+                if text:
+                    yield StreamEvent(type="reasoning", chunk=text)
+        elif block.get("type") == "text":
+            text = _block_text(block)
+            if text:
+                yield text
+        else:
+            raise click.ClickException(
+                f"Unsupported Foundry content block type: {block.get('type')!r}."
+            )
 
 
 def _parse_json_object(value: str | Mapping[str, Any], name: str) -> dict[str, Any]:

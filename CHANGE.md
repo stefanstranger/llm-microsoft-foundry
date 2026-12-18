@@ -2,9 +2,20 @@
 title: Change Log
 description: Project change notes for llm-microsoft-foundry
 author: Microsoft
-ms.date: 2026-11-29
+ms.date: 2026-12-18
 ms.topic: reference
 ---
+
+## 2026-12-18 - 0.4.1
+
+Fixed structured chat content handling for Mistral thinking responses:
+
+* Normalize text and thinking blocks in sync and async chat responses,
+  with and without streaming
+* Emit thinking as LLM reasoning so `--hide-reasoning` controls its display
+* Preserve answer text from mixed blocks and ordinary string responses
+* Prevent response assembly and logging crashes, including subsequent chat turns
+* Report unsupported or malformed content blocks as explicit errors
 
 ## 2026-11-29 - 0.4.0
 

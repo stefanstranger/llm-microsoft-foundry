@@ -6,8 +6,9 @@ import click
 import httpx
 import llm
 import pytest
+import sqlite_utils
 from click.testing import CliRunner
-from llm.parts import TextPart, ToolCallPart
+from llm.parts import ReasoningPart, TextPart, ToolCallPart
 
 import llm_microsoft_foundry as foundry
 
@@ -783,6 +784,199 @@ def _async_model():
         api_base=API_BASE,
         supports_tools=True,
     )
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "contents,answer,reasoning",
+    [
+        (["Ordinary answer."], "Ordinary answer.", ""),
+        ([None, "", []], "", ""),
+        (
+            [[{"type": "thinking", "thinking": [
+                {"type": "text", "text": "Consider this."}
+            ], "closed": True}]],
+            "",
+            "Consider this.",
+        ),
+        (
+            [
+                [{"type": "thinking", "thinking": [
+                    {"type": "text", "text": "First. "},
+                    {"type": "text", "text": "Second."},
+                ], "closed": True}],
+                [{"type": "thinking", "thinking": []},
+                 {"type": "text", "text": "Washington"}],
+                ", D.C.",
+                [{"type": "text", "text": " is the capital."}],
+            ],
+            "Washington, D.C. is the capital.",
+            "First. Second.",
+        ),
+    ],
+)
+def test_chat_content_reasoning_logging_and_next_turn(
+    monkeypatch, asynchronous, stream, contents, answer, reasoning
+):
+    api = FakeFoundry(monkeypatch)
+    if stream:
+        api.reply_stream([{"content": content} for content in contents])
+    else:
+        blocks = []
+        for content in contents:
+            if isinstance(content, str):
+                blocks.append({"type": "text", "text": content})
+            elif content:
+                blocks.extend(content)
+        # Also exercise the ordinary non-streaming string and null shapes.
+        content = contents[0] if len(contents) == 1 else blocks
+        api.reply({"content": content})
+    api.reply_text("Next answer.", stream)
+
+    def check_parts(messages):
+        parts = [part for message in messages for part in message.parts]
+        assert "".join(p.text for p in parts if isinstance(p, TextPart)) == answer
+        assert "".join(
+            p.text for p in parts if isinstance(p, ReasoningPart)
+        ) == reasoning
+
+    if asynchronous:
+        async def run():
+            conversation = _async_model().conversation()
+            response = await conversation.prompt("Capital?", stream=stream)
+            assert await response.text() == answer
+            check_parts(await response.messages())
+            logged_response = await response.to_sync_response()
+            logged_response.log_to_db(sqlite_utils.Database(memory=True))
+            followup = await conversation.prompt("And next?", stream=stream)
+            assert await followup.text() == "Next answer."
+
+        asyncio.run(run())
+    else:
+        conversation = _model().conversation()
+        response = conversation.prompt("Capital?", stream=stream)
+        assert response.text() == answer
+        check_parts(response.messages())
+        response.log_to_db(sqlite_utils.Database(memory=True))
+        assert conversation.prompt("And next?", stream=stream).text() == "Next answer."
+
+    assert api.requests[1]["messages"][-1] == {
+        "role": "user", "content": "And next?"
+    }
+    if answer or reasoning:
+        assert api.requests[1]["messages"][-2] == {
+            "role": "assistant", "content": answer
+        }
+
+
+@pytest.mark.parametrize("hide_reasoning", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_cli_structured_reasoning_can_be_hidden(
+    monkeypatch, tmp_path, hide_reasoning, stream, asynchronous
+):
+    from llm.cli import cli
+
+    monkeypatch.setenv("LLM_USER_PATH", str(tmp_path))
+    (tmp_path / "foundry_models.yaml").write_text(
+        "models:\n"
+        "- model_id: foundry-reasoning-test\n"
+        f"  api_base: {API_BASE}\n"
+        "  deployment: test-deployment\n"
+    )
+    api = FakeFoundry(monkeypatch)
+    content = [
+        {"type": "thinking", "thinking": [
+            {"type": "text", "text": "Considering capitals."}
+        ], "closed": True},
+        {"type": "text", "text": "Washington, D.C."},
+    ]
+    if stream:
+        api.reply_stream([{"content": content}])
+    else:
+        api.reply({"content": content})
+    api.reply_text("Continued.", stream)
+    flags = []
+    if hide_reasoning:
+        flags.append("--hide-reasoning")
+    if not stream:
+        flags.append("--no-stream")
+    if asynchronous:
+        flags.append("--async")
+    runner = CliRunner()
+    result = runner.invoke(
+        cli, ["-m", "foundry-reasoning-test", "Capital?", *flags],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert "Washington, D.C." in result.output
+    if stream or hide_reasoning:
+        assert ("Considering capitals." in result.output) is not hide_reasoning
+    assert "'type':" not in result.output
+    followup = runner.invoke(
+        cli, ["-c", "And next?", *flags], catch_exceptions=False
+    )
+    assert followup.exit_code == 0, followup.output
+    assert "Continued." in followup.output
+    assert api.requests[1]["messages"][-2:] == [
+        {"role": "assistant", "content": "Washington, D.C."},
+        {"role": "user", "content": "And next?"},
+    ]
+
+
+@pytest.mark.parametrize("hide_reasoning", [False, True])
+def test_interactive_chat_with_structured_reasoning(
+    monkeypatch, tmp_path, hide_reasoning
+):
+    from llm.cli import cli
+
+    monkeypatch.setenv("LLM_USER_PATH", str(tmp_path))
+    (tmp_path / "foundry_models.yaml").write_text(
+        "models:\n"
+        "- model_id: foundry-chat-test\n"
+        f"  api_base: {API_BASE}\n"
+        "  deployment: test-deployment\n"
+    )
+    api = FakeFoundry(monkeypatch)
+    api.reply_stream([{"content": [
+        {"type": "thinking", "thinking": [
+            {"type": "text", "text": "Considering capitals."}
+        ]},
+        {"type": "text", "text": "Amsterdam."},
+    ]}])
+    api.reply_text("Washington, D.C.", stream=True)
+    flags = ["--hide-reasoning"] if hide_reasoning else []
+    result = CliRunner().invoke(
+        cli, ["chat", "-m", "foundry-chat-test", *flags],
+        input="Capital of the Netherlands?\nAnd the US?\nexit\n",
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 0, result.output
+    assert "Amsterdam." in result.output
+    assert "Washington, D.C." in result.output
+    assert ("Considering capitals." in result.output) is not hide_reasoning
+    assert "'type':" not in result.output
+    assert api.requests[1]["messages"][-2:] == [
+        {"role": "assistant", "content": "Amsterdam."},
+        {"role": "user", "content": "And the US?"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "content,error",
+    [
+        (42, "content must be a string, list or null"),
+        (["raw"], "content blocks must be objects"),
+        ([{"type": "image"}], "Unsupported Foundry content block type"),
+        ([{"type": "text", "text": 42}], "text content must be a string"),
+        ([{"type": "thinking", "thinking": "raw"}], "thinking content must be a list"),
+        ([{"type": "thinking", "thinking": [{}]}], "Expected a Foundry text"),
+    ],
+)
+def test_invalid_content_raises_explicit_error(content, error):
+    with pytest.raises(click.ClickException, match=error):
+        list(foundry._content_chunks(content))
 
 
 @pytest.mark.parametrize("stream", [False, True])
